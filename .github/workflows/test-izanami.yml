@@ -1,0 +1,14 @@
+name: Test Izanami
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/izanami.yml
+      - .github/workflows/test-izanami.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    uses: ./.github/workflows/izanami.yml
