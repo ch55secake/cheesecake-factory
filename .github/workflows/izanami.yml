@@ -1,0 +1,130 @@
+name: Izanami
+
+on:
+  workflow_call:
+    inputs:
+      izanami-version:
+        description: Izanami release tag, including the v prefix.
+        type: string
+        default: v0.6.0
+      report:
+        description: One of findings, hotspots, complexity, duplicates, architecture or docs.
+        type: string
+        default: findings
+      check:
+        description: Fail on violations or incomplete analysis (architecture and docs only).
+        type: boolean
+        default: false
+    outputs:
+      report-url:
+        description: Download URL for the complete Izanami report.
+        value: ${{ jobs.scan.outputs.report-url }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: izanami-${{ github.workflow }}-${{ github.ref }}-${{ inputs.report }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: izanami-${{ inputs.report }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      report-url: ${{ steps.upload.outputs.artifact-url }}
+    env:
+      VERSION: ${{ inputs.izanami-version }}
+      REPORT: ${{ inputs.report }}
+      CHECK: ${{ inputs.check }}
+    steps:
+      - name: Download and verify Izanami
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Expected an Izanami release tag such as v0.6.0.' >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            architecture|docs) ;;
+            findings|complexity|duplicates|hotspots)
+              if [[ "$CHECK" == true ]]; then
+                echo 'Only architecture and docs support check: true.' >&2
+                exit 1
+              fi ;;
+            *) echo 'Unsupported Izanami report.' >&2; exit 1 ;;
+          esac
+
+          base="https://github.com/ch55secake/izanami/releases/download/$VERSION"
+          archive="izanami-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 "$base/SHA256SUMS" -o SHA256SUMS
+          digest=$(awk -v file="$archive" '$2 == file { print $1 }' SHA256SUMS)
+          if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Expected one SHA-256 digest for $archive." >&2
+            exit 1
+          fi
+          curl -fsSL --retry 3 "$base/$archive" -o "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict -
+          tar -xzf "$archive" -- izanami
+          ./izanami "$REPORT" --help > /dev/null
+
+      - name: Check out the calling repository with history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run Izanami
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=("$REPORT" .)
+          if [[ "$REPORT" == hotspots ]]; then
+            file="$RUNNER_TEMP/izanami-$REPORT.txt"
+          else
+            args+=(--json)
+            file="$RUNNER_TEMP/izanami-$REPORT.json"
+          fi
+          if [[ "$CHECK" == true ]]; then
+            args+=(--check)
+          fi
+
+          # A failed --check still produces a useful report. Preserve its exit status.
+          status=0
+          "$RUNNER_TEMP/izanami" "${args[@]}" > "$file" || status=$?
+          if [[ ! -s "$file" ]]; then
+            echo 'Izanami produced no report.' >&2
+            exit 1
+          fi
+          echo "path=$file" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Izanami %s · %s\n\nRevision: %s\n\n' "$VERSION" "$REPORT" "$(git rev-parse HEAD)"
+            # Keep repository-controlled paths and names inside indented code.
+            case "$REPORT" in
+              hotspots) sed 's/^/    /' "$file" ;;
+              findings)
+                jq -r '
+                  "Maintenance candidates: \(.findings | length) (last \(.window_days) days)",
+                  "Skipped files: \(.skipped_files | length) · Skipped versions: \(.skipped_versions)\n",
+                  (.findings[:5][] | "    [\(.priority)] \(.name | @json)  \(.path | @json):\(.start)  · \(.commits | length) edits")
+                ' "$file" ;;
+              complexity) jq -r '"Measured functions: \(.functions | length) · Skipped files: \(.skipped_files | length)"' "$file" ;;
+              duplicates) jq -r '"Duplicate groups: \(.groups | length) · Skipped files: \(.repositories[0].skipped_files | length) · Skipped versions: \(.repositories[0].skipped_versions)"' "$file" ;;
+              architecture) jq -r '"Violations: \(.violations | length) · Partial analysis: \(.partial)"' "$file" ;;
+              docs) jq -r '"Findings: \(.findings | length) · Diagnostics: \(.diagnostics | length) · CLI examples: \(.examples)"' "$file" ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload full report
+        id: upload
+        if: ${{ !cancelled() && steps.scan.outputs.path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: izanami-${{ inputs.report }}
+          path: ${{ steps.scan.outputs.path }}
+          if-no-files-found: error

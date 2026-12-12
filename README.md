@@ -60,6 +60,55 @@ Use `go-version-input` or `go-version-file` to select the Go version, and use
 `work-dir` and `cache-dependency-path` for Go modules outside the repository root. The
 default text output fails the job when a vulnerability is found.
 
+## Izanami
+
+Run [Izanami](https://github.com/ch55secake/izanami) against the calling
+repository's committed files and Git history. No Rust toolchain, secrets or
+project build are needed.
+
+```yaml
+name: Maintenance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  izanami:
+    uses: ch55secake/cheesecake-factory/.github/workflows/izanami.yml@main
+```
+
+The default `findings` report highlights frequently edited, complex Rust and
+Go functions. It shows the top five in the job summary and uploads the full
+report as the `izanami-findings` artifact. Findings are advisory. Subsequent
+jobs can use `needs.izanami.outputs.report-url` to link to the artifact.
+
+Use `report` to select a different analysis. For example, to enforce
+[architecture rules](https://github.com/ch55secake/izanami/blob/main/docs/architecture.md)
+committed at `.izanami/architecture.json`:
+
+```yaml
+jobs:
+  boundaries:
+    uses: ch55secake/cheesecake-factory/.github/workflows/izanami.yml@main
+    with:
+      report: architecture
+      check: true
+```
+
+- `izanami-version` selects a release tag (default `v0.6.0`). The workflow
+  verifies the Linux binary against the release's `SHA256SUMS`.
+- `report` accepts `findings`, `complexity`, `duplicates`, `hotspots`,
+  `architecture` or `docs`. Choose a release that supports the report;
+  `docs` requires a newer release than `v0.6.0`. Each call uploads
+  `izanami-<report>` as JSON, except `hotspots` which produces text.
+- `check: true` passes `--check` to `architecture` or `docs`. Violations or
+  incomplete analysis fail the job and the report is still uploaded.
+
 ## SonarQube
 
 The reusable workflow supports both SonarQube Cloud and SonarQube Server. The
