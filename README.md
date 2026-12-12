@@ -83,9 +83,22 @@ jobs:
 ```
 
 The default `findings` report highlights frequently edited, complex Rust and
-Go functions. It shows the top five in the job summary and uploads the full
-report as the `izanami-findings` artifact. Findings are advisory. Subsequent
-jobs can use `needs.izanami.outputs.report-url` to link to the artifact.
+Go functions. The Actions summary links to the scanned revision and full
+report. It previews up to ten results with source links, evidence and
+suggested fixes where available. Subsequent jobs can use
+`needs.izanami.outputs.report-url` to link to the artifact.
+
+On `pull_request`, Izanami prioritises reviews that overlap the diff and
+adds up to ten inline annotations per report in **Files changed**. A
+function review points at the first changed line in its range; a boundary
+violation points at a changed import in the chain. A marked line is a place
+to review, not proof the PR introduced the problem.
+
+Findings, documentation issues, architecture violations and duplicate groups
+with repeated joint edits produce warnings. Raw complexity, file activity
+and other duplicate matches stay in the summary. Pushes never annotate.
+Set `annotate: false` to disable annotations without changing the report or
+the check result. No PR write permission is needed.
 
 Use `report` to select a different analysis. For example, to enforce
 [architecture rules](https://github.com/ch55secake/izanami/blob/main/docs/architecture.md)
@@ -100,14 +113,15 @@ jobs:
       check: true
 ```
 
-- `izanami-version` selects a release tag (default `v0.6.0`). The workflow
+- `izanami-version` selects a release tag (default `v0.9.0`). The workflow
   verifies the Linux binary against the release's `SHA256SUMS`.
 - `report` accepts `findings`, `complexity`, `duplicates`, `hotspots`,
   `architecture` or `docs`. Choose a release that supports the report;
-  `docs` requires a newer release than `v0.6.0`. Each call uploads
+  `docs` requires `v0.9.0` or later. Each call uploads
   `izanami-<report>` as JSON, except `hotspots` which produces text.
-- `check: true` passes `--check` to `architecture` or `docs`. Violations or
-  incomplete analysis fail the job and the report is still uploaded.
+- `check: true` passes `--check` to `architecture` or `docs` and marks their
+  annotations as errors. Violations or incomplete analysis anywhere in the
+  scan fail the job. The summary and artifact remain available.
 
 ## SonarQube
 
