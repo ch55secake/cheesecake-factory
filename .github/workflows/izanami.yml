@@ -6,7 +6,7 @@ on:
       izanami-version:
         description: Izanami release tag, including the v prefix.
         type: string
-        default: v0.6.0
+        default: v0.9.0
       report:
         description: One of findings, hotspots, complexity, duplicates, architecture or docs.
         type: string
@@ -15,6 +15,10 @@ on:
         description: Fail on violations or incomplete analysis (architecture and docs only).
         type: boolean
         default: false
+      annotate:
+        description: Annotate actionable results on changed pull request lines.
+        type: boolean
+        default: true
     outputs:
       report-url:
         description: Download URL for the complete Izanami report.
@@ -45,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'Expected an Izanami release tag such as v0.6.0.' >&2
+            echo 'Expected an Izanami release tag such as v0.9.0.' >&2
             exit 1
           fi
           case "$REPORT" in
@@ -101,23 +105,6 @@ jobs:
             exit 1
           fi
           echo "path=$file" >> "$GITHUB_OUTPUT"
-          {
-            printf '### Izanami %s · %s\n\nRevision: %s\n\n' "$VERSION" "$REPORT" "$(git rev-parse HEAD)"
-            # Keep repository-controlled paths and names inside indented code.
-            case "$REPORT" in
-              hotspots) sed 's/^/    /' "$file" ;;
-              findings)
-                jq -r '
-                  "Maintenance candidates: \(.findings | length) (last \(.window_days) days)",
-                  "Skipped files: \(.skipped_files | length) · Skipped versions: \(.skipped_versions)\n",
-                  (.findings[:5][] | "    [\(.priority)] \(.name | @json)  \(.path | @json):\(.start)  · \(.commits | length) edits")
-                ' "$file" ;;
-              complexity) jq -r '"Measured functions: \(.functions | length) · Skipped files: \(.skipped_files | length)"' "$file" ;;
-              duplicates) jq -r '"Duplicate groups: \(.groups | length) · Skipped files: \(.repositories[0].skipped_files | length) · Skipped versions: \(.repositories[0].skipped_versions)"' "$file" ;;
-              architecture) jq -r '"Violations: \(.violations | length) · Partial analysis: \(.partial)"' "$file" ;;
-              docs) jq -r '"Findings: \(.findings | length) · Diagnostics: \(.diagnostics | length) · CLI examples: \(.examples)"' "$file" ;;
-            esac
-          } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
       - name: Upload full report
@@ -128,3 +115,169 @@ jobs:
           name: izanami-${{ inputs.report }}
           path: ${{ steps.scan.outputs.path }}
           if-no-files-found: error
+
+      # The checkout belongs to the caller. Keep the renderer in the reusable
+      # workflow and isolate Python from modules in the inspected repository.
+      - name: Render report and annotate changed lines
+        id: render
+        if: ${{ !cancelled() && steps.scan.outputs.path != '' }}
+        shell: python3 -I {0}
+        env:
+          REPORT_PATH: ${{ steps.scan.outputs.path }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          PR_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          ANNOTATE: ${{ inputs.annotate }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from functools import cache
+          from pathlib import Path
+          from urllib.parse import quote
+
+          env = os.environ
+          kind = env["REPORT"]
+          revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          repo = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+          summary = [f"### Izanami · {kind}", "",
+                     f"{env['VERSION']} · [{revision[:12]}]({repo}/commit/{revision})"]
+          if env["ARTIFACT_URL"]:
+              summary[-1] += f" · [Full report]({env['ARTIFACT_URL']})"
+          raw = Path(env["REPORT_PATH"]).read_text(encoding="utf-8")
+          if kind == "hotspots":
+              summary.extend(["", *("    " + line for line in raw.splitlines())])
+              Path(env["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n")
+              raise SystemExit
+          report = json.loads(raw)
+
+          @cache
+          def changed_lines():
+              # The default PR checkout is the merge commit. Compare its tree
+              # to the event base so line numbers match the scanned revision.
+              ranges = {}
+              cmd = ["git", "-c", "core.quotePath=false", "diff", "--no-color",
+                     "--no-ext-diff", "--no-textconv", "--find-renames", "-U0",
+                     "--dst-prefix=b/", env["PR_BASE"], revision, "--"]
+              with subprocess.Popen(cmd, stdout=subprocess.PIPE) as diff:
+                  path = None
+                  for line in diff.stdout:
+                      if line.startswith(b"diff --git "):
+                          path = None
+                      elif path is None and line.startswith(b"+++ b/"):
+                          path = line[6:].rstrip(b"\t\n").decode("utf-8", "surrogateescape")
+                      elif path and line.startswith(b"@@ "):
+                          hunk = re.match(rb"@@ -[\d,]+ \+(\d+)(?:,(\d+))? @@", line)
+                          if hunk and (count := int(hunk[2] or 1)):
+                              start = int(hunk[1])
+                              ranges.setdefault(path, []).append((start, start + count - 1))
+                  if diff.wait():
+                      raise SystemExit("Could not determine changed lines")
+              return ranges
+
+          def text(value, limit=180):
+              clean = " ".join(str(value).split())
+              return clean if len(clean) <= limit else clean[:limit] + "…"
+
+          def code(value):
+              # Never interpolate free-form report text as Markdown.
+              return "`" + text(value).replace("`", "ˋ").replace("|", r"\|") + "`"
+
+          def source(path, line):
+              label = code(f"{path}:{line}")
+              return f"[{label}]({repo}/blob/{revision}/{quote(path)}#L{line})"
+
+          def annotate(path, line, message):
+              # Escape workflow command data and the additional property delimiters.
+              prop = (path.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      .replace(":", "%3A").replace(",", "%2C"))
+              body = text(message, 700).replace("%", "%25")
+              level = "error" if env["CHECK"] == "true" else "warning"
+              print(f"::{level} file={prop},line={line},title=Izanami · {kind}::{body}")
+
+          def span(item):
+              return (item["line"], item["line"]) if "line" in item else (item["start"], item["end"])
+
+          def changed_witness(locations):
+              # A transitive rule or a group of copies can have multiple witnesses.
+              for item in locations:
+                  start, end = span(item)
+                  for a, b in changed_lines().get(item["path"], []):
+                      if a <= end and b >= start:
+                          return item, max(start, a)
+
+          touched, other = [], []
+          annotated = set()
+          limit = 10
+
+          def row(locations, label, evidence, suggestion=""):
+              match = changed_witness(locations) if suggestion and env["PR_BASE"] else None
+              location, line = match or (locations[0], span(locations[0])[0])
+              path = location["path"]
+              if (match and env["ANNOTATE"] == "true" and len(annotated) < limit
+                      and (path, line) not in annotated):
+                  annotate(path, line, f"{label}: {evidence}. {suggestion}")
+                  annotated.add((path, line))
+              rows = touched if match else other
+              if len(rows) < limit:
+                  link = source(path, line)
+                  if kind == "duplicates":
+                      peer = locations[1] if location is locations[0] else locations[0]
+                      link += "<br>" + source(peer["path"], peer["start"])
+                  detail = code(evidence)
+                  if suggestion:
+                      detail += "<br>" + code(suggestion)
+                  rows.append(f"| {link} | {code(label)} | {detail} |")
+
+          diagnostics = []
+          if kind == "findings":
+              stats = f"**{len(report['findings'])} maintenance candidates** over {report['window_days']} days"
+              for f in report["findings"]:
+                  row([f], f"{f['priority']} · {f['name']}",
+                      f"{len(f['commits'])} edits on {f['active_days']} days · cognitive {f['cognitive']}",
+                      f["suggestion"])
+          elif kind == "complexity":
+              stats = f"**{len(report['functions'])} functions measured** · highest cognitive complexity first"
+              for f in report["functions"][:limit]:
+                  row([f], f["name"], f"Cognitive {f['cognitive']} · cyclomatic {f['cyclomatic']} · nesting {f['nesting']}")
+          elif kind == "duplicates":
+              stats = f"**{len(report['groups'])} duplicate groups**"
+              for group in report["groups"]:
+                  locations = group["locations"]
+                  evidence = f"{group['tokens']} tokens"
+                  coupled = next((c for c in group["coupling"] if "review" in c), None)
+                  if coupled:
+                      evidence += f" · {len(coupled['all_changed'])} joint edits on {coupled['shared_days']} days"
+                  row(locations, f"{group['kind']} · {len(locations)} copies", evidence,
+                      coupled["review"]["suggestion"] if coupled else "")
+          elif kind == "architecture":
+              stats = f"**{len(report['violations'])} violations** · partial analysis: {report['partial']}"
+              diagnostics = [d for graph in report["graphs"].values() for d in graph["diagnostics"]]
+              for v in report["violations"]:
+                  chain = v["chain"]
+                  route = " → ".join([chain[0]["from"], *(edge["to"] for edge in chain)])
+                  row(chain, v["rule"], route, v["suggestion"])
+          elif kind == "docs":
+              diagnostics = report["diagnostics"]
+              stats = (f"**{len(report['findings'])} findings** · {report['references']} references"
+                       f" · {report['examples']} CLI examples")
+              for f in report["findings"]:
+                  row([f], f["kind"], f["evidence"], f["suggestion"])
+
+          summary.extend(["", stats])
+          coverage = report["repositories"][0] if kind == "duplicates" else report
+          if "skipped_files" in coverage:
+              summary[-1] += f" · {len(coverage['skipped_files'])} skipped files"
+              if "skipped_versions" in coverage:
+                  summary[-1] += f" · {coverage['skipped_versions']} skipped versions"
+              if coverage.get("shallow"):
+                  summary.extend(["", "**Limited history:** shallow checkout."])
+          if diagnostics:
+              summary.extend(["", f"**{len(diagnostics)} diagnostics**", ""])
+              summary.extend("- " + code(d) for d in diagnostics[:5])
+          rows = (touched + other)[:limit]
+          if rows:
+              summary.extend(["", "| Source | Result | Evidence and next step |", "| --- | --- | --- |", *rows])
+          if env["PR_BASE"] and env["ANNOTATE"] == "true" and kind != "complexity":
+              summary.extend(["", f"PR annotations: {len(annotated)} (changed lines only, up to {limit})."])
+          Path(env["GITHUB_STEP_SUMMARY"]).write_text("\n".join(summary) + "\n")
