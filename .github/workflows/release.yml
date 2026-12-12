@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: app
+      prepare-target:
+        description: Optional Make target to generate assets before building release binaries.
+        required: false
+        type: string
+        default: ''
       build-package:
         description: Go package containing the executable to build.
         required: false
@@ -138,6 +143,12 @@ jobs:
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare release assets
+        if: inputs.prepare-target != ''
+        env:
+          TARGET: ${{ inputs.prepare-target }}
+        run: make -- "$TARGET"
 
       - name: Generate GoReleaser configuration
         env:
