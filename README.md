@@ -139,6 +139,9 @@ published semantic release. Set the optional `version` input to a higher
 `major.minor.patch` value for a deliberate major or minor version bump, such as `2.0.0`.
 Use `ldflags` to pass linker flags to each build, such as `-s -w` or
 `-X main.version=1.0.0`. `cgo-enabled` controls `CGO_ENABLED`, and
+Set `prepare-target` to a Make target such as `workers` to generate embedded
+assets before GoReleaser builds the binaries. Leave it unset to skip preparation.
+
 `goreleaser-version` selects the GoReleaser version. `generate-notes` controls whether
 GoReleaser generates the release changelog.
 Use `cgo-enabled: '0'` for portable binaries that do not require cgo, especially when
